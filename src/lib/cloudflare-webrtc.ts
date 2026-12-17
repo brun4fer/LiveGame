@@ -3,6 +3,10 @@ export type BrowserWebRtcSession = {
   sessionUrl: string | null;
 };
 
+const WEBRTC_CONFIGURATION: RTCConfiguration = {
+  iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
+};
+
 export async function waitForIceGathering(peer: RTCPeerConnection, timeoutMs = 3000): Promise<void> {
   if (peer.iceGatheringState === "complete" || peer.signalingState === "closed") return;
   await new Promise<void>((resolve) => {
@@ -41,7 +45,7 @@ async function negotiate(peer: RTCPeerConnection, endpoint: string) {
 }
 
 export async function publishCameraStream(stream: MediaStream, endpoint: string, options?: { maxVideoBitrate?: number; maxVideoFramerate?: number }): Promise<BrowserWebRtcSession> {
-  const peer = new RTCPeerConnection();
+  const peer = new RTCPeerConnection(WEBRTC_CONFIGURATION);
   try {
     for (const track of stream.getTracks()) peer.addTransceiver(track, { direction: "sendonly" });
     const sessionUrl = await negotiate(peer, endpoint);
@@ -67,7 +71,7 @@ export async function publishCameraStream(stream: MediaStream, endpoint: string,
 }
 
 export async function receiveCameraStream(endpoint: string): Promise<BrowserWebRtcSession & { stream: MediaStream }> {
-  const peer = new RTCPeerConnection();
+  const peer = new RTCPeerConnection(WEBRTC_CONFIGURATION);
   const stream = new MediaStream();
   try {
     peer.addTransceiver("video", { direction: "recvonly" });

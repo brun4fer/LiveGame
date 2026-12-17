@@ -1187,11 +1187,19 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
       const published = await publishCameraStream(captureStreamRef.current, activeSession.publishUrl);
       if (!recordingRef.current) { closeWebRtcSession(published); return null; }
       publisherSessionRef.current = published;
-      published.peer.onconnectionstatechange = () => {
+      const handleConnectionState = () => {
         if (!["failed", "disconnected"].includes(published.peer.connectionState) || publisherSessionRef.current !== published) return;
         setNotice("Realtime camera sharing was interrupted. Reconnecting; local recording and cloud replay continue.");
         schedulePublisherReconnect(activeSession);
       };
+      published.peer.onconnectionstatechange = handleConnectionState;
+      handleConnectionState();
+      window.setTimeout(() => {
+        if (recordingRef.current && publisherSessionRef.current === published && published.peer.connectionState !== "connected") {
+          setNotice("The live image has not connected yet. Reconnecting; the local recording continues.");
+          schedulePublisherReconnect(activeSession);
+        }
+      }, 12_000);
       return null;
     } catch (error) {
       return `${error instanceof Error ? error.message : "Realtime camera sharing could not start."} Local recording and cloud replay are still available.`;
