@@ -32,11 +32,11 @@ export async function listSharedDrafts() {
 
 export async function getSharedDraft(id: string) {
   const { user, workspace } = await requireWorkspace();
-  const draft = await prisma.sharedLiveDraft.findFirstOrThrow({ where: { id, userId: user.id }, include: { moments: { orderBy: { startTime: "asc" } }, link: { include: { match: { select: { title: true } }, session: { include: { segments: { where: { status: RecordingSegmentStatus.READY }, orderBy: { sequence: "asc" } } } } } } } });
+  const draft = await prisma.sharedLiveDraft.findFirstOrThrow({ where: { id, userId: user.id }, include: { moments: { orderBy: { startTime: "asc" } }, link: { include: { match: { select: { title: true } }, session: { include: { segments: { where: { status: { in: [RecordingSegmentStatus.READY, RecordingSegmentStatus.FAILED] } }, orderBy: { sequence: "asc" } } } } } } } });
   const session = draft.link.session;
   const types = await prisma.momentType.findMany({ where: { workspaceId: workspace.id, active: true }, orderBy: { sortOrder: "asc" }, select: { id: true, name: true, color: true } });
   return { id: draft.id, title: draft.link.match.title, savedAt: draft.savedAt, moments: draft.moments, types,
-    session: session ? { id: session.id, status: session.status, provider: session.provider, playbackUrl: session.playbackUrl, startedAt: session.startedAt, recordingStartedAt: session.recordingStartedAt, segments: session.segments.map((segment) => ({ id: segment.id, sequence: segment.sequence, startedAtSeconds: segment.startedAtSeconds, durationSeconds: segment.durationSeconds, readyAt: segment.readyAt, playbackUrl: createPlaybackUrl(segment.storageKey).url })) } : null };
+    session: session ? { id: session.id, status: session.status, provider: session.provider, playbackUrl: session.playbackUrl, startedAt: session.startedAt, recordingStartedAt: session.recordingStartedAt, failedSegments: session.segments.filter((segment) => segment.status === RecordingSegmentStatus.FAILED).length, segments: session.segments.filter((segment) => segment.status === RecordingSegmentStatus.READY).map((segment) => ({ id: segment.id, sequence: segment.sequence, startedAtSeconds: segment.startedAtSeconds, durationSeconds: segment.durationSeconds, readyAt: segment.readyAt, playbackUrl: createPlaybackUrl(segment.storageKey).url })) } : null };
 }
 
 export async function saveSharedDraft(id: string) {

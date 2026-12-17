@@ -3,13 +3,34 @@ export type BrowserWebRtcSession = {
   sessionUrl: string | null;
 };
 
+export async function waitForIceGathering(peer: RTCPeerConnection, timeoutMs = 3000): Promise<void> {
+  if (peer.iceGatheringState === "complete" || peer.signalingState === "closed") return;
+  await new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      peer.removeEventListener("icegatheringstatechange", onChange);
+      peer.removeEventListener("signalingstatechange", onChange);
+      resolve();
+    };
+    const onChange = () => { if (peer.iceGatheringState === "complete" || peer.signalingState === "closed") finish(); };
+    const timer = setTimeout(finish, timeoutMs);
+    peer.addEventListener("icegatheringstatechange", onChange);
+    peer.addEventListener("signalingstatechange", onChange);
+    onChange();
+  });
+}
+
 async function negotiate(peer: RTCPeerConnection, endpoint: string) {
   const offer = await peer.createOffer();
   await peer.setLocalDescription(offer);
+  // Include gathered candidates in the single WHIP/WHEP request. The client
+  // does not send subsequent trickle-ICE PATCH requests.
+  await waitForIceGathering(peer);
+  if (peer.signalingState === "closed") throw new Error("WebRTC connection closed before negotiation.");
   const response = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/sdp" },
-    body: offer.sdp,
+    body: peer.localDescription?.sdp || offer.sdp,
     signal: AbortSignal.timeout(15_000),
   });
   if (!response.ok) throw new Error(`WebRTC negotiation failed (${response.status}).`);

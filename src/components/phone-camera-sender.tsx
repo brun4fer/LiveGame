@@ -7,6 +7,7 @@ import { Button, Panel, Select } from "@/components/ui";
 import { closeWebRtcSession, publishCameraStream, type BrowserWebRtcSession } from "@/lib/cloudflare-webrtc";
 import type { LiveSessionRecord } from "@/lib/domain";
 import { apiFetch } from "@/lib/http";
+import { retryReplayUpload } from "@/lib/replay-upload-retry";
 
 type CameraRotation = 0 | 90 | 180 | 270;
 type WakeLockHandle = { release(): Promise<void>; addEventListener(type: "release", listener: () => void): void };
@@ -93,6 +94,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
   const reconnectAttemptsRef = useRef(0);
   const wakeLockRef = useRef<WakeLockHandle | null>(null);
   const pendingUploadTasksRef = useRef(new Set<Promise<void>>());
+  const failedUploadSequencesRef = useRef(new Set<number>());
   const commandBusyRef = useRef(false);
   const lastCommandVersionRef = useRef(0);
   const lastAcknowledgedVersionRef = useRef(0);
@@ -183,26 +185,31 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
   const uploadSegment = useCallback(async (sessionId: string, sequence: number, startedAtSeconds: number, blob: Blob, durationSeconds: number) => {
     if (!blob.size || durationSeconds <= 0) return;
     setPendingUploads((value) => value + 1);
-    let prepared: PreparedSegment | null = null;
+    const preparedState: { current: PreparedSegment | null } = { current: null };
     try {
-      prepared = await apiFetch<PreparedSegment>(`/api/camera/${encodeURIComponent(token)}/segments`, {
-        method: "POST",
-        body: JSON.stringify({ liveSessionId: sessionId, sequence, startedAtSeconds, mimeType: blob.type || "video/webm" }),
+      await retryReplayUpload(async () => {
+        const prepared = await apiFetch<PreparedSegment>(`/api/camera/${encodeURIComponent(token)}/segments`, {
+          method: "POST",
+          body: JSON.stringify({ liveSessionId: sessionId, sequence, startedAtSeconds, mimeType: blob.type || "video/webm" }),
+        });
+        preparedState.current = prepared;
+        const uploaded = await fetch(prepared.uploadUrl, { method: "PUT", headers: { "Content-Type": blob.type || "video/webm" }, body: blob, signal: AbortSignal.timeout(20_000) });
+        if (!uploaded.ok) {
+          const payload = await uploaded.text().catch(() => "");
+          const detail = payload.match(/<Message>([^<]+)<\/Message>/)?.[1] || payload.slice(0, 160);
+          throw new Error(`Replay upload failed (${uploaded.status})${detail ? `: ${detail}` : "."}`);
+        }
+        await apiFetch(`/api/camera/${encodeURIComponent(token)}/segments/${prepared.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ liveSessionId: sessionId, durationSeconds, fileSize: blob.size }),
+        });
       });
-      const uploaded = await fetch(prepared.uploadUrl, { method: "PUT", headers: { "Content-Type": blob.type || "video/webm" }, body: blob });
-      if (!uploaded.ok) {
-        const payload = await uploaded.text().catch(() => "");
-        const detail = payload.match(/<Message>([^<]+)<\/Message>/)?.[1] || payload.slice(0, 160);
-        throw new Error(`Replay upload failed (${uploaded.status})${detail ? `: ${detail}` : "."}`);
-      }
-      await apiFetch(`/api/camera/${encodeURIComponent(token)}/segments/${prepared.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ liveSessionId: sessionId, durationSeconds, fileSize: blob.size }),
-      });
-      setWarning(null);
+      failedUploadSequencesRef.current.delete(sequence);
+      if (!failedUploadSequencesRef.current.size) setWarning(null);
     } catch (uploadError) {
-      if (prepared) void fetch(`/api/camera/${encodeURIComponent(token)}/segments/${prepared.id}?liveSessionId=${encodeURIComponent(sessionId)}`, { method: "DELETE" });
-      setWarning(`${uploadError instanceof Error ? uploadError.message : "Replay upload failed."} The live image is still transmitting.`);
+      if (preparedState.current) void fetch(`/api/camera/${encodeURIComponent(token)}/segments/${preparedState.current.id}?liveSessionId=${encodeURIComponent(sessionId)}`, { method: "DELETE" }).catch(() => undefined);
+      failedUploadSequencesRef.current.add(sequence);
+      setWarning(`${uploadError instanceof Error ? uploadError.message : "Replay upload failed."} The live image may continue, but ${failedUploadSequencesRef.current.size} recording segment(s) are missing from cloud replay.`);
     } finally {
       setPendingUploads((value) => Math.max(0, value - 1));
     }
@@ -261,7 +268,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
   async function startBroadcast(commandVersion?: number) {
     setStarting(true);
     setError(null);
-    setWarning(null);
+    setWarning(failedUploadSequencesRef.current.size ? `${failedUploadSequencesRef.current.size} recording segment(s) are missing from cloud replay.` : null);
     setConnection("connecting");
     try {
       const stream = outputRef.current || await connectCamera();
@@ -269,6 +276,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
       const session = await apiFetch<PairedSession>(`/api/camera/${encodeURIComponent(token)}/session`, { method: "POST", body: "{}" });
       sessionRef.current = session;
       if (previousSessionId !== session.id) {
+        failedUploadSequencesRef.current.clear();
         const lastSegment = session.segments.at(-1);
         sequenceRef.current = (lastSegment?.sequence ?? -1) + 1;
         timelineRef.current = lastSegment ? lastSegment.startedAtSeconds + (lastSegment.durationSeconds || 0) : 0;
@@ -395,7 +403,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
           commandBusyRef.current = true;
           try {
             await stopBroadcast(control.commandVersion);
-            if (control.endRequested) setWarning("The match has ended on the computer. You can now close this page.");
+            if (control.endRequested) setWarning(failedUploadSequencesRef.current.size ? `The match ended, but ${failedUploadSequencesRef.current.size} recording segment(s) could not be uploaded to cloud replay.` : "The match has ended on the computer. You can now close this page.");
           } finally {
             commandBusyRef.current = false;
           }
@@ -405,7 +413,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
             body: JSON.stringify({ state: "READY", commandVersion: control.commandVersion }),
           });
           lastAcknowledgedVersionRef.current = control.commandVersion;
-          if (control.endRequested) setWarning("The match has ended on the computer. You can now close this page.");
+          if (control.endRequested) setWarning(failedUploadSequencesRef.current.size ? `The match ended, but ${failedUploadSequencesRef.current.size} recording segment(s) could not be uploaded to cloud replay.` : "The match has ended on the computer. You can now close this page.");
         }
       } catch (reason) {
         if (!cancelled) setWarning(reason instanceof Error ? reason.message : "The phone lost contact with the match computer.");

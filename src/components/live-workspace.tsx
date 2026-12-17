@@ -20,6 +20,7 @@ import { getRememberedMatchVideoParts, rememberMatchVideoPart, type LocalMatchVi
 import { getReplayEdge, locateReplayPosition } from "@/lib/live-replay";
 import { getMatchPeriodAtTime } from "@/lib/match-periods";
 import { shouldUploadReplayFromOrigin } from "@/lib/replay-upload-origin";
+import { retryReplayUpload } from "@/lib/replay-upload-retry";
 import { SmartVideoExportSession } from "@/lib/smart-video-export";
 import { formatTime, roundTime } from "@/lib/time";
 import { downloadBlob, exportMomentClip, exportSegmentedMomentClip, planSegmentedMomentExport, type TimedVideoSource } from "@/lib/video-export";
@@ -275,6 +276,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
   const captureStreamRef = useRef<MediaStream | null>(null);
   const rotatedCameraResourcesRef = useRef<RotatedCameraResources | null>(null);
   const publisherSessionRef = useRef<BrowserWebRtcSession | null>(null);
+  const publisherReconnectTimerRef = useRef<number | null>(null);
   const viewerSessionRef = useRef<BrowserWebRtcSession | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordingRef = useRef(false);
@@ -297,6 +299,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
   const fetchedSequenceRef = useRef(-1);
   const replayCommandRef = useRef(0);
   const pendingUploadsRef = useRef(new Set<Promise<void>>());
+  const failedCloudSegmentsRef = useRef(new Set<string>());
   const presenceStateRef = useRef({ atLiveEdge: true, playheadSeconds: 0 });
   const cameraStreamGenerationRef = useRef(0);
   const cameraMuteTimerRef = useRef<number | null>(null);
@@ -481,6 +484,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
 
   useEffect(() => () => {
     recordingRef.current = false;
+    if (publisherReconnectTimerRef.current !== null) window.clearTimeout(publisherReconnectTimerRef.current);
     cameraStreamGenerationRef.current += 1;
     if (cameraMuteTimerRef.current !== null) window.clearTimeout(cameraMuteTimerRef.current);
     if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);
@@ -1173,21 +1177,39 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
   }
 
   async function startRealtimePublisher(activeSession: LiveSessionRecord) {
+    if (publisherReconnectTimerRef.current !== null) window.clearTimeout(publisherReconnectTimerRef.current);
+    publisherReconnectTimerRef.current = null;
     closeWebRtcSession(publisherSessionRef.current);
     publisherSessionRef.current = null;
     if (!activeSession.publishUrl) return activeSession.realtimeError || "Realtime camera sharing is unavailable. Check the Cloudflare Stream configuration.";
     if (!captureStreamRef.current) return "The camera stream is not available for realtime sharing.";
     try {
       const published = await publishCameraStream(captureStreamRef.current, activeSession.publishUrl);
+      if (!recordingRef.current) { closeWebRtcSession(published); return null; }
       publisherSessionRef.current = published;
       published.peer.onconnectionstatechange = () => {
         if (!["failed", "disconnected"].includes(published.peer.connectionState) || publisherSessionRef.current !== published) return;
-        setNotice("Realtime camera sharing was interrupted. Local recording and cloud replay are still running.");
+        setNotice("Realtime camera sharing was interrupted. Reconnecting; local recording and cloud replay continue.");
+        schedulePublisherReconnect(activeSession);
       };
       return null;
     } catch (error) {
       return `${error instanceof Error ? error.message : "Realtime camera sharing could not start."} Local recording and cloud replay are still available.`;
     }
+  }
+
+  function schedulePublisherReconnect(activeSession: LiveSessionRecord) {
+    if (!recordingRef.current || publisherReconnectTimerRef.current !== null) return;
+    publisherReconnectTimerRef.current = window.setTimeout(() => {
+      publisherReconnectTimerRef.current = null;
+      if (!recordingRef.current || !captureStreamRef.current) return;
+      void startRealtimePublisher(activeSession).then((warning) => {
+        if (warning && recordingRef.current) {
+          setNotice(`${warning} Retrying the live connection.`);
+          schedulePublisherReconnect(activeSession);
+        }
+      });
+    }, 3000);
   }
 
   async function waitForWirelessCamera(commandVersion: number, timeoutMs = 35_000) {
@@ -1327,6 +1349,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
       }
       void recordNextSegment(next);
       const realtimeWarning = await startRealtimePublisher(next);
+      if (realtimeWarning && next.publishUrl) schedulePublisherReconnect(next);
       const replayWarning = shouldUploadReplayFromOrigin(window.location) ? "" : " Cloud replay is unavailable on an insecure connection; the local recording remains available on this computer.";
       setNotice((realtimeWarning
         ? `Live recording started. A local copy is being saved as ${archiveFileNameRef.current}. ${realtimeWarning}`
@@ -1340,8 +1363,13 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
     try {
       const result = await apiFetch<{ url: string }>(`/api/matches/${matchId}/share`, { method: "POST" });
       setShareUrl(result.url);
-      try { await navigator.clipboard.writeText(result.url); setNotice("Share link copied. Each recipient gets their own private analysis."); }
-      catch { setNotice("Share link created. Copy it from the field below."); }
+      const target = new URL(result.url);
+      const localAddress = target.hostname === "localhost" || target.hostname === "127.0.0.1" || target.hostname === "::1" || target.hostname.endsWith(".local") || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(target.hostname);
+      const connectionNote = localAddress || target.protocol !== "https:"
+        ? " This local or insecure address may not be reachable from another network. Open Live Game using its public HTTPS address to share externally."
+        : " Each recipient gets their own private analysis.";
+      try { await navigator.clipboard.writeText(result.url); setNotice(`Share link copied.${connectionNote}`); }
+      catch { setNotice(`Share link created. Copy it from the field below.${connectionNote}`); }
     } catch (error) { setNotice(error instanceof Error ? error.message : "Could not create the share link."); }
   }
 
@@ -1402,11 +1430,12 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
     // Keep the full local archive, while making independent replay segments
     // available to viewers. Insecure LAN origins cannot use these uploads.
     const cloudReplayEnabled = shouldUploadReplayFromOrigin(window.location);
-    const preparation = cloudReplayEnabled
-      ? apiFetch<PreparedSegment>(`/api/live-sessions/${activeSession.id}/segments`, {
+    const prepareSegment = () => apiFetch<PreparedSegment>(`/api/live-sessions/${activeSession.id}/segments`, {
           method: "POST",
           body: JSON.stringify({ sequence, startedAtSeconds, mimeType }),
-        }).then((prepared) => ({ prepared, error: null })).catch((error: unknown) => ({ prepared: null, error }))
+        });
+    const preparation = cloudReplayEnabled
+      ? prepareSegment().then((prepared) => ({ prepared, error: null })).catch((error: unknown) => ({ prepared: null, error }))
       : Promise.resolve({ prepared: null, error: null });
     const chunks: BlobPart[] = [];
     const recorder = new MediaRecorder(captureStreamRef.current, {
@@ -1462,12 +1491,14 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
         setSession((current) => current && current.id === activeSession.id
           ? { ...current, segments: [...current.segments.filter((segment) => segment.sequence !== sequence), localSegment].sort((a, b) => a.sequence - b.sequence) }
           : current);
-        if (!prepared) {
-          if (error) throw error instanceof Error ? error : new Error(`Cloud replay segment ${sequence + 1} could not be prepared.`);
-          return;
-        }
+        if (!cloudReplayEnabled) return;
+        let currentPrepared = prepared;
         try {
-          const saved = await uploadSegment(activeSession.id, prepared, blob, durationSeconds);
+          const saved = await retryReplayUpload(async (attempt) => {
+            if (attempt > 0 || !currentPrepared) currentPrepared = await prepareSegment();
+            return uploadSegment(activeSession.id, currentPrepared, blob, durationSeconds);
+          });
+          failedCloudSegmentsRef.current.delete(`${activeSession.id}:${sequence}`);
           setSession((current) => current && current.id === activeSession.id
             ? { ...current, segments: [...current.segments.filter((segment) => segment.sequence !== sequence), saved].sort((a, b) => a.sequence - b.sequence) }
             : current);
@@ -1477,10 +1508,11 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
             localSegmentUrlsRef.current.delete(sequence);
           }, 1_000);
         } catch (uploadError) {
-          await apiFetch(`/api/live-sessions/${activeSession.id}/segments/${prepared.id}`, { method: "DELETE" }).catch(() => undefined);
-          throw uploadError;
+          if (currentPrepared) await apiFetch(`/api/live-sessions/${activeSession.id}/segments/${currentPrepared.id}`, { method: "DELETE" }).catch(() => undefined);
+          throw uploadError || error;
         }
       }).catch((error) => {
+        failedCloudSegmentsRef.current.add(`${activeSession.id}:${sequence}`);
         console.warn(`Cloud replay segment ${sequence + 1} was not uploaded. Local replay and recording continue.`, error);
         setNotice(`Cloud upload failed for recording segment ${sequence + 1}. The segment is only available on this device; do not close this page before recovering the recording.`);
       });
@@ -1493,7 +1525,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
 
   async function uploadSegment(liveSessionId: string, prepared: PreparedSegment, blob: Blob, durationSeconds: number) {
     if (!blob.size) throw new Error(`Recording segment ${prepared.sequence + 1} contains no video data.`);
-    const response = await fetch(prepared.uploadUrl, { method: "PUT", headers: { "Content-Type": blob.type }, body: blob });
+    const response = await fetch(prepared.uploadUrl, { method: "PUT", headers: { "Content-Type": blob.type }, body: blob, signal: AbortSignal.timeout(60_000) });
     if (!response.ok) throw new Error(`Recording segment ${prepared.sequence + 1} could not be stored.`);
     const saved = await apiFetch<LiveSegmentRecord>(`/api/live-sessions/${liveSessionId}/segments/${prepared.id}`, { method: "PATCH", body: JSON.stringify({ durationSeconds, fileSize: blob.size }) });
     fetchedSequenceRef.current = Math.max(fetchedSequenceRef.current, saved.sequence);
@@ -1569,6 +1601,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
         body: JSON.stringify({ sourceType: "BROWSER_CAMERA", enableRealtime: true }),
       }).catch(() => null);
       const realtimeWarning = realtimeSession ? await startRealtimePublisher(realtimeSession) : "Realtime camera sharing could not be resumed. Recording is still running.";
+      if (realtimeWarning && realtimeSession?.publishUrl) schedulePublisherReconnect(realtimeSession);
       setNotice(realtimeWarning
         ? `Part ${partNumber} started at ${formatTime(segmentTimelineCursorRef.current)} in a new local MP4. ${realtimeWarning}`
         : `Part ${partNumber} started at ${formatTime(segmentTimelineCursorRef.current)} in a new local MP4.`);
@@ -1607,7 +1640,9 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
       }
       if (lastPartNumber === 1 && match?.firstHalfEndSeconds === null) void saveAutomaticPeriodMarker("firstHalfEndSeconds", segmentTimelineCursorRef.current);
       if (lastPartNumber >= 2 && match?.secondHalfEndSeconds === null) void saveAutomaticPeriodMarker("secondHalfEndSeconds", segmentTimelineCursorRef.current);
-      setNotice(localFailed
+      setNotice(failedCloudSegmentsRef.current.size
+        ? `The match ended, but ${failedCloudSegmentsRef.current.size} recording segment(s) could not be uploaded. ${localFailed ? "The local recording could not be finalized either." : "The local recording remains on this computer."}`
+        : localFailed
         ? "The match ended, but the current local recording part could not be finalized. Previously completed parts remain available."
         : `The match ended. ${Math.max(lastPartNumber, localParts.length)} local recording part${Math.max(lastPartNumber, localParts.length) === 1 ? "" : "s"} saved.`);
     } catch (error) {

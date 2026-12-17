@@ -562,23 +562,23 @@ For an existing deployed database, run `npx prisma migrate deploy` after pulling
 
 ### Realtime camera sharing
 
-Live Game is local-first by default. The complete first- and second-half MP4 files and the rewindable replay stay on the camera computer, while annotations remain in the application database. R2 replay upload and Cloudflare Stream are optional features for multi-device use.
+Live Game keeps the full local recording when using a camera on the computer. On HTTPS or localhost it also attempts to upload independent replay segments to R2. Cloudflare Stream is used for the real-time picture, and both services must be configured for live viewing and replay on other devices.
 
 Cloudflare Stream is disabled by default while multi-device transmission is not being used.
 
 1. Enable Cloudflare Stream on the same Cloudflare account.
 2. Create an Account API Token with **Stream Write** permission.
 3. Set `CLOUDFLARE_STREAM_ENABLED=true` only when realtime sharing is required.
-4. Set `NEXT_PUBLIC_LIVE_CLOUD_REPLAY_ENABLED=true` when a camera connected directly to the computer must upload rewindable replay to R2. The wireless phone page always attempts the replay upload because other devices cannot access the phone's local storage.
+4. Configure the `R2_*` variables for the Live Game replay bucket and allow the deployed HTTPS origin in its CORS policy. Both computer and phone attempt to upload replay segments while filming.
 5. Add `CLOUDFLARE_STREAM_ACCOUNT_ID` to the local environment and Vercel.
 6. Add `CLOUDFLARE_STREAM_API_TOKEN` to the local environment and Vercel. This secret must never use a `NEXT_PUBLIC_` prefix.
-7. Set `CLOUDFLARE_STREAM_RECORDING_MODE` to `off` when the local files remain the recording source, or `automatic` when an additional Stream recording is required.
+7. Leave `CLOUDFLARE_STREAM_RECORDING_MODE` set to `off`. Stream WebRTC does not currently record WHIP broadcasts; replay uses the separate R2 segments.
 8. Optionally set `CLOUDFLARE_STREAM_ALLOWED_ORIGINS` to a comma-separated list of authorised hostnames.
 9. Redeploy Live Game after changing the variables.
 
 The wireless phone button is available only when Stream is configured. R2 credentials and the production-domain CORS entry are also required for shared rewind and clip export. Cloudflare Stream carries the current live image; R2 stores the independent ten-second replay segments. The database stores the short-lived remote-control state so the match computer can start and stop the paired phone reliably across Vercel instances. The Stream API token and R2 credentials remain server-side and are never included in the QR code.
 
-When both optional flags are disabled, starting and reviewing the match does not require Cloudflare media services and no automatic replay upload is attempted.
+Stream and R2 require internet access; a saved private analysis references the source recording, so its replay is only available when the relevant R2 segments were successfully uploaded. Live delivery and R2 usage may incur provider charges.
 
 When developing through an insecure LAN address such as `http://192.168.x.x:3000`, replay segments stay in that browser instead of being uploaded to R2. Use `http://localhost:3000` on the camera computer, or HTTPS in production, for persistent cloud replay and full-video uploads.
 
