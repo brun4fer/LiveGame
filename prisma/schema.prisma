@@ -56,6 +56,8 @@ model User {
   playlists Playlist[]
   createdInvites WorkspaceInvite[] @relation("InviteCreatedBy")
   claimedInvites WorkspaceInvite[] @relation("InviteClaimedBy")
+  sharedLiveDrafts SharedLiveDraft[]
+  sharedLiveLinks SharedLiveLink[]
 
   @@index([workspaceId])
 }
@@ -197,6 +199,7 @@ model Match {
   video             Video?
   moments           Moment[]
   liveSessions      LiveSession[]
+  sharedLiveLinks   SharedLiveLink[]
   seasonRecord      Season?      @relation(fields: [seasonId], references: [id], onDelete: SetNull)
   opponentClub      Club?        @relation("OpponentClub", fields: [opponentClubId], references: [id], onDelete: SetNull)
   competitionRecord Competition? @relation(fields: [competitionId], references: [id], onDelete: SetNull)
@@ -206,6 +209,53 @@ model Match {
   @@index([seasonId])
   @@index([opponentClubId])
   @@index([competitionId])
+}
+
+model SharedLiveLink {
+  id          String   @id @default(cuid())
+  tokenHash   String   @unique
+  matchId     String
+  sessionId   String
+  createdById String
+  createdAt   DateTime @default(now())
+  revokedAt   DateTime?
+  match       Match @relation(fields: [matchId], references: [id], onDelete: Restrict)
+  session     LiveSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  createdBy   User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  drafts      SharedLiveDraft[]
+
+  @@index([matchId])
+}
+
+model SharedLiveDraft {
+  id        String   @id @default(cuid())
+  linkId    String
+  sessionId String
+  userId    String
+  savedAt   DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  link      SharedLiveLink @relation(fields: [linkId], references: [id], onDelete: Restrict)
+  session   LiveSession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  moments   SharedLiveMoment[]
+
+  @@unique([linkId, userId])
+  @@unique([sessionId, userId])
+  @@index([userId, savedAt])
+}
+
+model SharedLiveMoment {
+  id        String   @id @default(cuid())
+  draftId   String
+  name      String
+  color     String
+  startTime Float
+  endTime   Float
+  createdAt DateTime @default(now())
+  draft     SharedLiveDraft @relation(fields: [draftId], references: [id], onDelete: Cascade)
+
+  @@index([draftId, startTime])
 }
 
 model LiveSession {
@@ -229,6 +279,8 @@ model LiveSession {
   segments    RecordingSegment[]
   moments     Moment[]
   presences   WorkspacePresence[]
+  sharedLiveLinks SharedLiveLink[]
+  sharedLiveDrafts SharedLiveDraft[]
 
   @@index([matchId, status])
   @@index([startedByUserId])

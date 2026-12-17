@@ -357,6 +357,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
   const [wirelessCamera, setWirelessCamera] = useState<WirelessCameraStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [liveViewers, setLiveViewers] = useState<LiveViewer[]>([]);
   const [clock, setClock] = useState(() => Date.now());
   const { soundEnabled, setSoundEnabled } = useSoundPreference();
@@ -1174,7 +1175,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
   async function startRealtimePublisher(activeSession: LiveSessionRecord) {
     closeWebRtcSession(publisherSessionRef.current);
     publisherSessionRef.current = null;
-    if (!activeSession.publishUrl) return null;
+    if (!activeSession.publishUrl) return activeSession.realtimeError || "Realtime camera sharing is unavailable. Check the Cloudflare Stream configuration.";
     if (!captureStreamRef.current) return "The camera stream is not available for realtime sharing.";
     try {
       const published = await publishCameraStream(captureStreamRef.current, activeSession.publishUrl);
@@ -1291,7 +1292,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
         method: "POST",
         body: JSON.stringify({
           sourceType: "BROWSER_CAMERA",
-          enableRealtime: process.env.NEXT_PUBLIC_LIVE_CLOUD_REPLAY_ENABLED === "true",
+          enableRealtime: true,
         }),
       });
       setSession(next);
@@ -1326,12 +1327,22 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
       }
       void recordNextSegment(next);
       const realtimeWarning = await startRealtimePublisher(next);
-      setNotice(realtimeWarning
+      const replayWarning = shouldUploadReplayFromOrigin(window.location) ? "" : " Cloud replay is unavailable on an insecure connection; the local recording remains available on this computer.";
+      setNotice((realtimeWarning
         ? `Live recording started. A local copy is being saved as ${archiveFileNameRef.current}. ${realtimeWarning}`
-        : `Live recording started and is now shared with the staff. A local copy is being saved as ${archiveFileNameRef.current}.`);
+        : `Live recording started and is now shared with the staff. A local copy is being saved as ${archiveFileNameRef.current}.`) + replayWarning);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "The live session could not be started.");
     }
+  }
+
+  async function createShare() {
+    try {
+      const result = await apiFetch<{ url: string }>(`/api/matches/${matchId}/share`, { method: "POST" });
+      setShareUrl(result.url);
+      try { await navigator.clipboard.writeText(result.url); setNotice("Share link copied. Each recipient gets their own private analysis."); }
+      catch { setNotice("Share link created. Copy it from the field below."); }
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Could not create the share link."); }
   }
 
   async function startExternalLink() {
@@ -1388,7 +1399,9 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
     const mimeType = supportedSegmentMimeType();
     const captureProfile = captureProfiles[captureMode];
     setCaptureDiagnostics((current) => ({ ...current, replayMimeType: mimeType }));
-    const cloudReplayEnabled = process.env.NEXT_PUBLIC_LIVE_CLOUD_REPLAY_ENABLED === "true" && shouldUploadReplayFromOrigin(window.location);
+    // Keep the full local archive, while making independent replay segments
+    // available to viewers. Insecure LAN origins cannot use these uploads.
+    const cloudReplayEnabled = shouldUploadReplayFromOrigin(window.location);
     const preparation = cloudReplayEnabled
       ? apiFetch<PreparedSegment>(`/api/live-sessions/${activeSession.id}/segments`, {
           method: "POST",
@@ -1469,6 +1482,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
         }
       }).catch((error) => {
         console.warn(`Cloud replay segment ${sequence + 1} was not uploaded. Local replay and recording continue.`, error);
+        setNotice(`Cloud upload failed for recording segment ${sequence + 1}. The segment is only available on this device; do not close this page before recovering the recording.`);
       });
       pendingUploadsRef.current.add(upload);
       void upload.finally(() => pendingUploadsRef.current.delete(upload));
@@ -1548,7 +1562,13 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
       if (partNumber === 2 && match?.secondHalfStartSeconds === null) {
         await saveAutomaticPeriodMarker("secondHalfStartSeconds", segmentTimelineCursorRef.current);
       }
-      const realtimeWarning = await startRealtimePublisher(session);
+      // The GET session does not expose publishing credentials. Request them again
+      // when resuming so a refreshed page can republish the same live input.
+      const realtimeSession = await apiFetch<LiveSessionRecord>(`/api/matches/${matchId}/live`, {
+        method: "POST",
+        body: JSON.stringify({ sourceType: "BROWSER_CAMERA", enableRealtime: true }),
+      }).catch(() => null);
+      const realtimeWarning = realtimeSession ? await startRealtimePublisher(realtimeSession) : "Realtime camera sharing could not be resumed. Recording is still running.";
       setNotice(realtimeWarning
         ? `Part ${partNumber} started at ${formatTime(segmentTimelineCursorRef.current)} in a new local MP4. ${realtimeWarning}`
         : `Part ${partNumber} started at ${formatTime(segmentTimelineCursorRef.current)} in a new local MP4.`);
@@ -1891,6 +1911,7 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
       <div className="flex shrink-0 items-center gap-1 border-r border-white/10 px-1.5 max-md:w-full max-md:border-b max-md:border-r-0">
         <Link href="/" title="Matches" aria-label="Matches" className="inline-flex h-8 items-center gap-1 rounded-md px-1.5 text-[10px] font-semibold text-slate-400 hover:bg-white/[.06] hover:text-white"><ArrowLeft size={12} /><span className="hidden 2xl:inline">Matches</span></Link>
         <Badge className="max-w-36 truncate border-cyan-300/25 bg-cyan-300/10 text-[10px] text-cyan-100" title={match.title}>Live: {match.title}</Badge>
+        <Button size="sm" className="h-8 whitespace-nowrap px-2 text-[10px]" disabled={!activeLive} onClick={() => void createShare()}><Link2 size={12} />Share live</Button>
         <button type="button" title="Edit match" aria-label="Edit match" onClick={() => setEditingMatch(true)} className="flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-white/[.06] hover:text-white"><Settings2 size={13} /></button>
       </div>
       <div className="order-3 grid w-full min-w-0 grid-cols-2 gap-1.5 px-2 py-1.5 sm:grid-cols-3 lg:grid-cols-6 xl:order-none xl:flex xl:w-auto xl:items-center" aria-label="Tag the previous 20 seconds">
@@ -1924,6 +1945,8 @@ export function LiveWorkspace({ matchId }: { matchId: string }) {
           : !activeLive ? <Button size="sm" variant="primary" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void startLive()} disabled={stopping}><Radio size={12} />{localParts.length ? "Start next part" : "Start live"}</Button> : recording ? <><Button size="sm" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void pauseRecording()} disabled={pausing || stopping}><Pause size={12} />{pausing ? "Saving part…" : "End part"}</Button><Button size="sm" variant="danger" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void stopLive()} disabled={pausing || stopping}><CircleStop size={12} />{stopping ? "Finalizing…" : "End match"}</Button></> : paused ? <><Button size="sm" variant="primary" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void resumeRecording()} disabled={pausing || stopping}><Play size={12} />Start next part</Button><Button size="sm" variant="danger" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void stopLive()} disabled={pausing || stopping}><CircleStop size={12} />End match</Button></> : <><Button size="sm" variant="primary" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void startLive()} disabled={!canStartCameraRecording || pausing || stopping}><Radio size={12} />{pausing ? "Saving part…" : "Start next part"}</Button><Button size="sm" variant="danger" className="h-8 whitespace-nowrap px-2 text-[10px]" onClick={() => void stopLive()} disabled={!canStartCameraRecording || pausing || stopping}><CircleStop size={12} />End match</Button></>}
       </div>
     </Panel>
+
+    {shareUrl ? <Panel className="flex shrink-0 items-center gap-2 p-2"><input readOnly aria-label="Share link" value={shareUrl} onFocus={(event) => event.currentTarget.select()} className="min-w-0 flex-1 rounded border border-white/10 bg-black/20 px-2 py-1 text-xs text-white" /><Button size="sm" onClick={() => setShareUrl(null)}>Close</Button></Panel> : null}
 
     {showExternalLink ? <Panel className="flex shrink-0 flex-col gap-2 border-cyan-300/20 p-3 sm:flex-row sm:items-end"><label className="grid min-w-0 flex-1 gap-1"><span className="text-[10px] font-semibold uppercase tracking-[.16em] text-slate-500">External video, live-stream or provider link</span><input autoFocus type="url" value={externalLinkInput} onChange={(event) => setExternalLinkInput(event.target.value)} placeholder="https://provider.example/live-camera.m3u8" className="h-9 w-full rounded-md border border-white/10 bg-black/20 px-3 text-xs text-white outline-none placeholder:text-slate-600 focus:border-cyan-300/50" /></label><Button variant="primary" className="h-9 shrink-0" disabled={startingExternalLink || !externalLinkInput.trim()} onClick={() => void startExternalLink()}>{startingExternalLink ? <Loader2 size={14} className="animate-spin" /> : <Link2 size={14} />}Show video</Button><Button className="h-9 shrink-0" onClick={() => setShowExternalLink(false)}>Cancel</Button><p className="text-[10px] leading-4 text-slate-500 sm:max-w-72">YouTube, direct MP4/WebM/HLS sources and provider pages are accepted. Export requires a direct source that permits CORS; protected provider pages may be view-only.</p></Panel> : null}
 

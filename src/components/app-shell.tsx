@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, BarChart3, CircleHelp, Goal, Home, ListVideo, LockKeyhole, LogOut, Map, Plus, Settings, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowLeft, BarChart3, CircleHelp, Goal, Home, LockKeyhole, LogOut, Map, Plus, Settings, Wrench } from "lucide-react";
 
 import { ManagementAccessDialog } from "@/components/management-access-dialog";
 import { Button, Label, Panel } from "@/components/ui";
@@ -17,7 +17,6 @@ const links = [
   { href: "/matches/new", label: "New match", icon: Plus, protected: true },
   { href: "/maps", label: "Maps", icon: Map, protected: false },
   { href: "/reports", label: "Reports", icon: BarChart3, protected: false },
-  { href: "/playlists", label: "Playlists", icon: ListVideo, protected: false },
   { href: "/maintenance", label: "Maintenance", icon: Wrench, protected: true },
   { href: "/settings", label: "Settings", icon: Settings, protected: true },
   { href: "/help", label: "Help", icon: CircleHelp, protected: false },

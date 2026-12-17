@@ -158,7 +158,16 @@ export async function updateMatch(matchId: string, input: Record<string, unknown
 export async function deleteMatch(matchId: string) {
   const account = await requireManagementWorkspace();
   const { workspace } = account;
-  const match = await prisma.match.findFirstOrThrow({ where: { id: matchId, workspaceId: workspace.id }, include: { video: true } });
+  const match = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Match" WHERE "id" = ${matchId} AND "workspaceId" = ${workspace.id} FOR UPDATE`;
+    const current = await tx.match.findFirstOrThrow({ where: { id: matchId, workspaceId: workspace.id }, include: { video: true } });
+    if (await tx.sharedLiveLink.count({ where: { matchId, drafts: { some: {} } } })) {
+      throw new Error("This match cannot be deleted while other accounts have analyses linked to its recording.");
+    }
+    await tx.sharedLiveLink.deleteMany({ where: { matchId, drafts: { none: {} } } });
+    await tx.match.delete({ where: { id: matchId } });
+    return current;
+  });
   if (match.video?.mediaAssetId) {
     const { appId, mediaWorkspace } = await ensureMediaWorkspace(account);
     const asset = await mediaPrisma.mediaAsset.findFirst({ where: { id: match.video.mediaAssetId, mediaWorkspaceId: mediaWorkspace.id } });
@@ -173,7 +182,6 @@ export async function deleteMatch(matchId: string) {
     }
     if (match.video?.storageKey) await deleteR2Object(match.video.storageKey);
   }
-  await prisma.match.delete({ where: { id: matchId } });
 }
 
 export async function saveVideo(matchId: string, input: Record<string, unknown>) {

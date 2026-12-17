@@ -19,11 +19,26 @@ async function negotiate(peer: RTCPeerConnection, endpoint: string) {
   return location ? new URL(location, endpoint).toString() : null;
 }
 
-export async function publishCameraStream(stream: MediaStream, endpoint: string): Promise<BrowserWebRtcSession> {
+export async function publishCameraStream(stream: MediaStream, endpoint: string, options?: { maxVideoBitrate?: number; maxVideoFramerate?: number }): Promise<BrowserWebRtcSession> {
   const peer = new RTCPeerConnection();
   try {
     for (const track of stream.getTracks()) peer.addTransceiver(track, { direction: "sendonly" });
-    return { peer, sessionUrl: await negotiate(peer, endpoint) };
+    const sessionUrl = await negotiate(peer, endpoint);
+    if (options?.maxVideoBitrate || options?.maxVideoFramerate) {
+      const sender = peer.getSenders().find((item) => item.track?.kind === "video");
+      if (sender) {
+        const parameters = sender.getParameters();
+        if (parameters.encodings?.length) {
+          for (const encoding of parameters.encodings) {
+            if (options.maxVideoBitrate) encoding.maxBitrate = options.maxVideoBitrate;
+            if (options.maxVideoFramerate) encoding.maxFramerate = options.maxVideoFramerate;
+          }
+          // Some browsers do not support changing encoding parameters; streaming must still start.
+          await sender.setParameters(parameters).catch(() => undefined);
+        }
+      }
+    }
+    return { peer, sessionUrl };
   } catch (error) {
     peer.close();
     throw error;

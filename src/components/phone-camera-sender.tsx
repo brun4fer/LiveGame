@@ -14,6 +14,12 @@ type PairedSession = LiveSessionRecord & { publishUrl?: string | null; realtimeA
 type PreparedSegment = { id: string; uploadUrl: string; sequence: number };
 type RotatedResources = { stream: MediaStream; video: HTMLVideoElement; stop(): void };
 type RemoteControl = { desiredBroadcasting: boolean; endRequested: boolean; commandVersion: number; expiresAt: string };
+type PhoneQuality = "balanced" | "low-bandwidth";
+
+const phoneProfiles = {
+  balanced: { width: 1280, height: 720, frameRate: 24, liveBitrate: 1_500_000, replayBitrate: 1_200_000 },
+  "low-bandwidth": { width: 960, height: 540, frameRate: 20, liveBitrate: 800_000, replayBitrate: 650_000 },
+} as const;
 
 const SEGMENT_MS = 10_000;
 
@@ -22,7 +28,7 @@ function recorderMimeType() {
   return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || "";
 }
 
-function createRotatedStream(source: MediaStream, rotation: CameraRotation): RotatedResources {
+function createRotatedStream(source: MediaStream, rotation: CameraRotation, frameRate: number): RotatedResources {
   if (rotation === 0) return { stream: source, video: document.createElement("video"), stop() {} };
   const video = document.createElement("video");
   video.srcObject = source;
@@ -33,12 +39,20 @@ function createRotatedStream(source: MediaStream, rotation: CameraRotation): Rot
   if (!context) throw new Error("This browser cannot rotate the camera image.");
   let frame = 0;
   let stopped = false;
-  const draw = () => {
+  let lastFrameTime = 0;
+  const draw = (timestamp: number) => {
     if (stopped) return;
+    if (lastFrameTime && timestamp - lastFrameTime < 1000 / frameRate) {
+      frame = requestAnimationFrame(draw);
+      return;
+    }
+    lastFrameTime = timestamp;
     const width = video.videoWidth || 1280;
     const height = video.videoHeight || 720;
-    canvas.width = rotation === 90 || rotation === 270 ? height : width;
-    canvas.height = rotation === 90 || rotation === 270 ? width : height;
+    const targetWidth = rotation === 90 || rotation === 270 ? height : width;
+    const targetHeight = rotation === 90 || rotation === 270 ? width : height;
+    if (canvas.width !== targetWidth) canvas.width = targetWidth;
+    if (canvas.height !== targetHeight) canvas.height = targetHeight;
     context.save();
     context.translate(canvas.width / 2, canvas.height / 2);
     context.rotate((rotation * Math.PI) / 180);
@@ -46,8 +60,8 @@ function createRotatedStream(source: MediaStream, rotation: CameraRotation): Rot
     context.restore();
     frame = requestAnimationFrame(draw);
   };
-  void video.play().then(draw);
-  const stream = canvas.captureStream(25);
+  void video.play().then(() => { if (!stopped) frame = requestAnimationFrame(draw); });
+  const stream = canvas.captureStream(frameRate);
   for (const track of source.getAudioTracks()) stream.addTrack(track);
   return {
     stream,
@@ -82,9 +96,11 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
   const commandBusyRef = useRef(false);
   const lastCommandVersionRef = useRef(0);
   const lastAcknowledgedVersionRef = useRef(0);
+  const qualityRef = useRef<PhoneQuality>("balanced");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceId, setDeviceId] = useState("");
   const [rotation, setRotation] = useState<CameraRotation>(0);
+  const [quality, setQuality] = useState<PhoneQuality>("balanced");
   const [cameraReady, setCameraReady] = useState(false);
   const [broadcasting, setBroadcasting] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -125,11 +141,12 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
     stopCamera();
     if (!navigator.mediaDevices?.getUserMedia) throw new Error("Open this link over HTTPS in Chrome or Safari to use the camera.");
     let source: MediaStream;
+    const profile = phoneProfiles[qualityRef.current];
     const video = {
       ...(nextDeviceId ? { deviceId: { exact: nextDeviceId } } : { facingMode: { ideal: "environment" } }),
-      width: { ideal: 1280 },
-      height: { ideal: 720 },
-      frameRate: { ideal: 25, max: 30 },
+      width: { ideal: profile.width },
+      height: { ideal: profile.height },
+      frameRate: { ideal: profile.frameRate, max: profile.frameRate },
     };
     try {
       source = await navigator.mediaDevices.getUserMedia({ video, audio: { echoCancellation: false, noiseSuppression: false } });
@@ -138,7 +155,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
       setWarning("The camera is connected without audio. Check microphone permission if match sound is required.");
     }
     sourceRef.current = source;
-    const resources = createRotatedStream(source, nextRotation);
+    const resources = createRotatedStream(source, nextRotation, profile.frameRate);
     rotatedRef.current = resources;
     outputRef.current = resources.stream;
     if (previewRef.current) {
@@ -199,7 +216,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
     const startedAtSeconds = timelineRef.current;
     const startedAt = performance.now();
     const chunks: Blob[] = [];
-    const recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: 2_500_000 });
+    const recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: phoneProfiles[qualityRef.current].replayBitrate });
     recorderRef.current = recorder;
     recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
     recorder.onstop = () => {
@@ -219,7 +236,8 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
   const publish = useCallback(async (stream: MediaStream, session: PairedSession) => {
     if (!session.publishUrl) throw new Error(session.realtimeError || "The live publishing address is unavailable.");
     closeWebRtcSession(webRtcRef.current);
-    const webRtc = await publishCameraStream(stream, session.publishUrl);
+    const profile = phoneProfiles[qualityRef.current];
+    const webRtc = await publishCameraStream(stream, session.publishUrl, { maxVideoBitrate: profile.liveBitrate, maxVideoFramerate: profile.frameRate });
     webRtcRef.current = webRtc;
     webRtc.peer.onconnectionstatechange = () => {
       const state = webRtc.peer.connectionState;
@@ -326,6 +344,14 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The selected camera could not be opened.");
     }
+  }
+
+  async function changeQuality(nextQuality: PhoneQuality) {
+    qualityRef.current = nextQuality;
+    setQuality(nextQuality);
+    if (!cameraReady) return;
+    try { await connectCamera(deviceId, rotation); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "The camera could not be reopened with this quality."); }
   }
 
   async function rotate() {
@@ -440,6 +466,7 @@ export function PhoneCameraSender({ token, matchTitle }: { token: string; matchT
     {warning ? <div role="status" className="flex items-start gap-2 rounded-lg border border-amber-300/30 bg-amber-400/10 p-3 text-sm text-amber-50"><AlertTriangle size={17} className="mt-0.5 shrink-0" /><span>{warning}</span></div> : null}
     <Panel className="flex flex-col gap-2 p-3 sm:flex-row sm:items-center">
       <Select aria-label="Phone camera" value={deviceId} onChange={(event) => void changeDevice(event.target.value)} disabled={starting || stopping} className="sm:flex-1">{devices.length ? devices.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Camera ${index + 1}`}</option>) : <option value="">Rear camera</option>}</Select>
+      <Select aria-label="Transmission quality" value={quality} onChange={(event) => void changeQuality(event.target.value as PhoneQuality)} disabled={starting || stopping || broadcasting} className="sm:flex-1"><option value="balanced">Balanced (720p)</option><option value="low-bandwidth">Low bandwidth (540p)</option></Select>
       <Button onClick={() => void rotate()} disabled={!cameraReady || starting || stopping}><RotateCw size={15} />Rotate {rotation}°</Button>
       <span className="inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-cyan-300/20 bg-cyan-300/10 px-3 text-sm text-cyan-100 sm:min-w-48">{starting || stopping ? <Loader2 size={15} className="animate-spin" /> : connection === "live" ? <Wifi size={15} /> : <WifiOff size={15} />}{stopping ? "Finalizing clips…" : starting ? "Starting from computer…" : broadcasting ? "Controlled by computer" : cameraReady ? "Waiting for computer" : "Camera not connected"}</span>
     </Panel>

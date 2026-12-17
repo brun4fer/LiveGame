@@ -7,9 +7,9 @@ export default function HelpPage() {
     <Item icon={Camera} title="Camera computer">Use Standard capture normally. If a phone image is vertical, rotate it before recording; the selected orientation is used in the preview, MP4, replay and exported clips. For an unstable adapter or capture card, select Compatibility 720p before connecting.</Item>
     <Item icon={Radio} title="Continuous recording">Start live recording before kick-off. The camera continues recording while any user rewinds or reviews a saved clip.</Item>
     <Item icon={RotateCcw} title="Replay and Go Live">Move the shared timeline backwards to review an incident. Go Live returns to the newest available image without changing anyone else’s position.</Item>
-    <Item icon={Users} title="Staff collaboration">Invite each staff member from Settings. Everyone watches the same recording but controls playback and personal playlists independently.</Item>
+    <Item icon={Users} title="Staff collaboration">Invite staff from Settings, or share a live link so another account can make a private analysis.</Item>
     <Item icon={ShieldCheck} title="Moment safety">Tagging a moment saves the previous 20 seconds immediately. The clip timing can then be adjusted without changing the underlying recording.</Item>
-    <Item icon={Download} title="Half-time review">Open Playlists to play your selected clips in sequence. Maps, reports and export continue to use the same saved moments and submoments.</Item>
+    <Item icon={Download} title="Half-time review">Review saved moments while the recording continues. Shared analyses are available from the matches page.</Item>
   </div></div>;
 }
 

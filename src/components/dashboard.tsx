@@ -11,6 +11,7 @@ import { apiFetch } from "@/lib/http";
 
 export function Dashboard() {
   const [matches, setMatches] = useState<MatchSummary[]>([]);
+  const [sharedDrafts, setSharedDrafts] = useState<Array<{ id: string; title: string; savedAt: string | null; momentCount: number }>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -18,6 +19,7 @@ export function Dashboard() {
   const [teamName, setTeamName] = useState("Team");
 
   useEffect(() => {
+    apiFetch<Array<{ id: string; title: string; savedAt: string | null; momentCount: number }>>("/api/shared-live").then(setSharedDrafts).catch((caught: Error) => setError(caught.message));
     Promise.all([apiFetch<MatchSummary[]>("/api/matches"), apiFetch<AccountPayload>("/api/account")])
       .then(([rows, account]) => { setMatches(rows); setTeamName(account.teamName || "Team"); })
       .catch((caught: Error) => setError(caught.message))
@@ -86,6 +88,7 @@ export function Dashboard() {
       </section>
 
       {error ? <Panel className="border-red-400/30 p-4 text-sm text-red-100">{error}</Panel> : null}
+      {sharedDrafts.length > 0 ? <section className="grid gap-3 md:grid-cols-2"><h2 className="md:col-span-2 text-lg font-semibold text-white">Shared live analyses</h2>{sharedDrafts.map((draft) => <Link key={draft.id} href={`/shared-live/${draft.id}`}><Panel className="p-4"><div className="flex items-center justify-between gap-2"><span className="font-semibold text-white">{draft.title}</span><Badge>{draft.savedAt ? "Saved" : "Private draft"}</Badge></div><p className="mt-2 text-sm text-slate-400">{draft.momentCount} moments · Open analysis</p></Panel></Link>)}</section> : null}
       {!loading && matches.length > 0 ? <div className="relative max-w-md"><Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" size={17} /><Input aria-label="Search matches" className="pl-10" placeholder="Search by opponent, competition or title" value={query} onChange={(event) => setQuery(event.target.value)} /></div> : null}
 
       <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">

@@ -29,7 +29,8 @@ export default function OnboardingPage() {
     const data = await response.json() as { error?: string };
     setBusy(false);
     if (!response.ok) return setError(data.error || (joining ? "Could not join the team." : "Could not create the team space."));
-    router.replace("/");
+    const next = new URLSearchParams(window.location.search).get("next");
+    router.replace(next?.startsWith("/share/") && !next.includes("\\") ? next : "/");
     router.refresh();
   }
 

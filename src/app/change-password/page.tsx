@@ -23,7 +23,9 @@ export default function ChangePasswordPage() {
     const data = await response.json() as { error?: string; needsOnboarding?: boolean };
     setBusy(false);
     if (!response.ok) return setError(data.error || "Could not change the password.");
-    router.replace(data.needsOnboarding ? "/onboarding" : "/");
+    const next = new URLSearchParams(window.location.search).get("next");
+    const safeNext = next?.startsWith("/share/") && !next.includes("\\") ? next : "/";
+    router.replace(data.needsOnboarding ? `/onboarding${safeNext === "/" ? "" : `?next=${encodeURIComponent(safeNext)}`}` : safeNext);
     router.refresh();
   }
 

@@ -22,7 +22,9 @@ export default function LoginPage() {
     setBusy(false);
     if (!response.ok) return setError(data.error || "Could not sign in.");
     const next = new URLSearchParams(window.location.search).get("next");
-    router.replace(data.mustChangePassword ? "/change-password" : data.needsOnboarding ? "/onboarding" : next || "/");
+    const safeNext = next?.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/";
+    const forward = safeNext === "/" ? "" : `?next=${encodeURIComponent(safeNext)}`;
+    router.replace(data.mustChangePassword ? `/change-password${forward}` : data.needsOnboarding ? `/onboarding${forward}` : safeNext);
     router.refresh();
   }
 
